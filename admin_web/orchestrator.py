@@ -5,7 +5,7 @@ from typing import Any
 
 import requests
 
-from shared.schedule import assess_next_action, initial_timing_check
+from shared.schedule import assess_next_action
 
 from .state import AdminState
 
@@ -48,32 +48,64 @@ class Orchestrator:
             # The commit may or may not have happened; reconciliation is authoritative.
             return None, f"回执/传输丢失：{type(exc).__name__}: {exc}", True
 
+    def client_cache_snapshot(self) -> dict[str, Any] | None:
+        """Read the client's persisted cache so the rollover schedule can wait
+        for the *actual* unexpired buckets (each expiring on its fetched TTL).
+
+        The cache itself is never cleared: starting a drill must not invalidate
+        records the client legitimately cached from the original zone.
+        """
+        if not self.client_url:
+            return None
+        try:
+            response = self.session.get(f"{self.client_url}/api/cache", timeout=2.5)
+            response.raise_for_status()
+            snap = response.json()
+        except requests.RequestException:
+            return None
+        clean: dict[str, Any] = {}
+        for kind in ("dnskey", "a"):
+            entry = snap.get(kind)
+            if isinstance(entry, dict) and "expires_at" in entry and "ttl" in entry:
+                clean[kind] = {
+                    "fetched_at": int(entry["fetched_at"]),
+                    "ttl": int(entry["ttl"]),
+                    "expires_at": int(entry["expires_at"]),
+                }
+        return clean or None
+
     def submit_rollover(self, params: dict[str, Any]) -> dict[str, Any]:
-        evaluation = self.check_plan(params)
+        # Carry the real client cache state so feasibility/scheduling account
+        # for buckets already fetched from the original zone. Do NOT reset the
+        # authority or clear the client cache here: the drill must start from
+        # the original zone while every cached record keeps its original TTL.
+        cache_snapshot = self.client_cache_snapshot()
+        check_params = dict(params)
+        if cache_snapshot is not None:
+            check_params["cache_snapshot"] = cache_snapshot
+        evaluation = self.check_plan(check_params)
         if not evaluation.get("feasible"):
             errors = evaluation.get("errors") or [evaluation.get("error", "参数不可行")]
             self.state.event("initial_no_solution", "；".join(errors), evaluation=evaluation)
             return {"ok": False, "evaluation": evaluation, "view": self.view()}
 
         clean = {
+            "strategy": evaluation.get("strategy"),
             "dnskey_ttl": int(evaluation["dnskey_ttl"]),
             "a_ttl": int(evaluation["a_ttl"]),
             "udp_cap": int(evaluation["udp_cap"]),
             "retire_seconds": int(evaluation["retire_seconds"]),
+            "cache_snapshot": evaluation.get("cache_snapshot"),
         }
-        # A new drill starts from a clean original phase and clean demo client
-        # cache. This prevents a pre-form query cached under factory TTLs from
-        # being mistaken for a TTL used by the rollover schedule. The fixed KSK
-        # remains fixed; only the demo ZSKs/phase are reset.
-        try:
-            self.reset_demo()
-        except Exception as exc:
-            return {"ok": False, "error": f"开始前重置失败：{type(exc).__name__}: {exc}", "view": self.view()}
         with self.state.lock:
             self.state.data["pending_start"] = clean
             self.state.data["last_error"] = None
             self.state.save()
-        self.state.event("plan_accepted", "参数和报文限额可行，已保存待发布计划", plan=clean)
+        self.state.event(
+            "plan_accepted",
+            f"参数和报文限额可行，采用 {clean['strategy']} 策略，已保存待发布计划（不清缓存）",
+            plan=clean,
+        )
         result = self.reconcile()
         result["evaluation"] = evaluation
         return result
@@ -101,20 +133,19 @@ class Orchestrator:
         # the first authority call before an abort or injected failure.
         pending = self.state.snapshot().get("pending_start")
         if not auth.get("plan") and pending:
-            timing = initial_timing_check(
-                int(auth["now"]),
-                int(pending["dnskey_ttl"]),
-                int(pending["a_ttl"]),
-                int(pending["retire_seconds"]),
-            )
-            if not timing["feasible"]:
+            # Re-validate against the authority's current drill clock and the
+            # carried cache snapshot. A restart/delay may have made the original
+            # schedule miss the deadline; in that case hold the original zone.
+            recheck = self.check_plan(pending)
+            if not recheck.get("feasible"):
+                reason = "；".join(recheck.get("errors") or ["重启后计划不再可行"])
                 with self.state.lock:
-                    self.state.data["assessment"] = timing
-                    self.state.data["hold"] = timing["reason"]
-                    self.state.data["last_error"] = timing["reason"]
+                    self.state.data["assessment"] = recheck.get("timing")
+                    self.state.data["hold"] = reason
+                    self.state.data["last_error"] = reason
                     self.state.save()
-                self.state.event("hold_original", timing["reason"])
-                return {"ok": False, "held": True, "reason": timing["reason"], "view": self.view()}
+                self.state.event("hold_original", reason)
+                return {"ok": False, "held": True, "reason": reason, "view": self.view()}
 
             if auto_publish:
                 data, error, uncertain = self._post("/rollover/start", pending)
@@ -130,7 +161,11 @@ class Orchestrator:
                             self.state.data["last_error"] = error
                             self.state.save()
                 else:
-                    self.state.event("phase_effective", "prepublished 已由权威端确认", response=data)
+                    self.state.event(
+                        "phase_effective",
+                        f"{data.get('phase')} 已由权威端确认（策略 {data.get('strategy')}）",
+                        response=data,
+                    )
                 try:
                     auth = self.get_auth_state()
                     with self.state.lock:

@@ -14,11 +14,17 @@ from shared.config import (
     DEFAULT_RETIRE_SECONDS,
     DEFAULT_UDP_CAP,
     NEXT_PHASE,
+    PHASE_DS_TRANSITION,
     PHASE_ORIGINAL,
+    PHASE_PREPUBLISHED,
+    STRATEGY_AUTO,
+    STRATEGY_DOUBLE,
+    STRATEGY_SINGLE,
+    STRATEGIES,
     ZSK_FLAGS,
 )
 from shared.dnssec import ds_sha256_text, generate_key
-from shared.schedule import initial_timing_check
+from shared.schedule import evaluate_strategies, initial_timing_check, legacy_expiries
 from shared.zone_builder import all_phase_sizes
 
 from .state import AuthState
@@ -43,11 +49,50 @@ def _candidate_keys(state: AuthState) -> dict[str, dict]:
     return keys
 
 
+def _sanitize_cache_snapshot(body: dict[str, Any], now: int) -> dict[str, Any] | None:
+    """Accept the client cache snapshot carried by the admin, keeping only
+    unexpired buckets and trusting the client-recorded fetched TTL/expiry.
+
+    The authority cannot inspect the client volume directly. It treats the
+    snapshot as untrusted input by clamping it to the current drill clock:
+    expired/malformed buckets are dropped, so an admin can only make the wait
+    longer, never shorter.
+    """
+    raw = body.get("cache_snapshot")
+    if not isinstance(raw, dict):
+        return None
+    clean: dict[str, Any] = {}
+    for kind in ("dnskey", "a"):
+        entry = raw.get(kind)
+        if not isinstance(entry, dict):
+            continue
+        try:
+            fetched_at = int(entry["fetched_at"])
+            ttl = int(entry["ttl"])
+            expires_at = int(entry["expires_at"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if ttl < 0 or fetched_at > now or expires_at <= now:
+            continue
+        # Reject an inconsistent snapshot rather than silently trusting it.
+        if expires_at != fetched_at + ttl:
+            continue
+        clean[kind] = {
+            "fetched_at": fetched_at,
+            "ttl": ttl,
+            "expires_at": expires_at,
+        }
+    return clean or None
+
+
 def evaluate_parameters(body: dict[str, Any], state: AuthState) -> dict[str, Any]:
     dnskey_ttl = _int_field(body, "dnskey_ttl", DEFAULT_DNSKEY_TTL)
     a_ttl = _int_field(body, "a_ttl", DEFAULT_A_TTL)
     udp_cap = _int_field(body, "udp_cap", DEFAULT_UDP_CAP)
     retire_seconds = _int_field(body, "retire_seconds", DEFAULT_RETIRE_SECONDS)
+    requested_strategy = body.get("strategy", STRATEGY_AUTO)
+    if requested_strategy not in STRATEGIES + [STRATEGY_AUTO]:
+        raise ValueError(f"未知策略：{requested_strategy}")
 
     errors: list[str] = []
     if not (1 <= dnskey_ttl <= 7 * 86400):
@@ -59,17 +104,16 @@ def evaluate_parameters(body: dict[str, Any], state: AuthState) -> dict[str, Any
     if not (2 <= retire_seconds <= 366 * 86400):
         errors.append("撤旧期限必须在 2..31622400 秒之间")
 
-    params_valid = len(errors) == 0
     now = int(state.state["now"])
-    timing = initial_timing_check(now, dnskey_ttl, a_ttl, retire_seconds)
-    if not timing["feasible"]:
-        errors.append(timing["reason"])
+    cache_snapshot = _sanitize_cache_snapshot(body, now)
 
+    # Exact wire sizes (including the double-RRSIG transition) only make sense
+    # once the numeric parameters are in range. The global max is reported for
+    # information; feasibility is decided per strategy below because only the
+    # double-sign transition reaches 561B while single-sign stays at 456B.
     sizes: dict[str, dict[str, int]] = {}
     max_size = 0
-    if params_valid:
-        # TTL values are in range, so exact wire sizes are meaningful even if
-        # the deadline is independently infeasible.
+    if not errors:
         sizes = all_phase_sizes(
             dnskey_ttl=dnskey_ttl,
             a_ttl=a_ttl,
@@ -77,20 +121,48 @@ def evaluate_parameters(body: dict[str, Any], state: AuthState) -> dict[str, Any
             sign_time=now,
         )
         max_size = max(max(values.values()) for values in sizes.values())
-        if max_size > udp_cap:
+
+    timing: dict[str, Any] | None = None
+    if not errors:
+        timing = evaluate_strategies(
+            now,
+            dnskey_ttl,
+            a_ttl,
+            retire_seconds,
+            udp_cap,
+            sizes,
+            cache_snapshot=cache_snapshot,
+        )
+        auto_chosen = timing["chosen"]
+        if requested_strategy == STRATEGY_AUTO:
+            chosen = auto_chosen
+        else:
+            chosen = requested_strategy if timing[requested_strategy]["feasible"] else None
+        timing["selected_strategy"] = chosen
+        timing["requested_strategy"] = requested_strategy
+        if chosen is None:
+            parts = []
+            for name, label in ((STRATEGY_SINGLE, "单签等待"), (STRATEGY_DOUBLE, "A 双签过渡")):
+                reason = timing[name]["reason"] or "未知原因"
+                parts.append(f"{label}不可行：{reason}")
             errors.append(
-                f"最大完整 DNS/UDP 应答为 {max_size} 字节，超过上限 {udp_cap} 字节；"
-                "为避免发送超限或 TC 截断，不能开始换钥，原区保持不变。"
+                "两种换钥策略都不可行，原区与客户端缓存保持不变。" + "；".join(parts)
             )
+    # Keep a legacy single-sign preview for older UI/tests that read this key.
+    legacy_timing = initial_timing_check(now, dnskey_ttl, a_ttl, retire_seconds)
 
     return {
         "feasible": not errors,
         "errors": errors,
+        "strategy": (timing or {}).get("selected_strategy"),
+        "requested_strategy": requested_strategy,
         "dnskey_ttl": dnskey_ttl,
         "a_ttl": a_ttl,
         "udp_cap": udp_cap,
         "retire_seconds": retire_seconds,
-        "timing": timing,
+        "timing": timing or legacy_timing,
+        "legacy_timing": legacy_timing,
+        "cache_snapshot": cache_snapshot,
         "sizes": sizes,
         "max_size": max_size,
         "udp_payload_with_8_byte_header_max": max_size + 8 if max_size else None,
@@ -229,12 +301,16 @@ def create_app(state: AuthState | None = None) -> Flask:
             if s["phase"] != PHASE_ORIGINAL or s.get("plan"):
                 return jsonify(ok=False, error="换钥计划已存在；如需重练请先 /reset"), 409
 
+            strategy = evaluation["strategy"]
+            first_phase = (
+                PHASE_PREPUBLISHED if strategy == STRATEGY_SINGLE else PHASE_DS_TRANSITION
+            )
             # Fault injection uses the same commit path as ordinary publishing.
             fault_mode = s.get("fault_mode", "none")
             armed_for = s.get("fault_armed_for")
-            if fault_mode == "reject" and armed_for in (None, "prepublished"):
+            if fault_mode == "reject" and armed_for in (None, first_phase):
                 s.setdefault("publish_calls", []).append(
-                    {"phase": "prepublished", "at_drill": s["now"], "result": "injected_no_effect"}
+                    {"phase": first_phase, "at_drill": s["now"], "result": "injected_no_effect"}
                 )
                 auth_state.save()
                 return jsonify(ok=False, error="模拟故障：权威端未使该阶段生效"), 500
@@ -243,23 +319,28 @@ def create_app(state: AuthState | None = None) -> Flask:
                 s["keys"]["zsk_new"] = generate_key(ZSK_FLAGS)
             params = evaluation
             now = int(s["now"])
+            strategy_timing = params["timing"][strategy]
             s["plan"] = {
+                "strategy": strategy,
                 "dnskey_ttl": params["dnskey_ttl"],
                 "a_ttl": params["a_ttl"],
                 "udp_cap": params["udp_cap"],
                 "retire_seconds": params["retire_seconds"],
                 "started_at": now,
                 "deadline_drill": params["timing"]["deadline_at"],
+                "schedule": strategy_timing,
                 "schedule_preview": params["timing"],
+                "legacy": params["timing"].get("legacy"),
+                "cache_snapshot": params.get("cache_snapshot"),
                 "sizes": params["sizes"],
                 "max_size": params["max_size"],
             }
-            s["phase"] = "prepublished"
-            s["first_effective"].setdefault("prepublished", now)
+            s["phase"] = first_phase
+            s["first_effective"].setdefault(first_phase, now)
             s.setdefault("publish_calls", []).append(
-                {"phase": "prepublished", "at_drill": now, "result": "effective_start"}
+                {"phase": first_phase, "at_drill": now, "result": "effective_start"}
             )
-            drop = fault_mode == "drop_once" and armed_for in (None, "prepublished")
+            drop = fault_mode == "drop_once" and armed_for in (None, first_phase)
             if drop:
                 s["fault_mode"] = "none"
                 s["fault_armed_for"] = None
@@ -267,20 +348,25 @@ def create_app(state: AuthState | None = None) -> Flask:
 
         if drop:
             _drop_response_like_lost_receipt()
-        return jsonify(ok=True, phase="prepublished", state=auth_state.public_snapshot())
+        return jsonify(ok=True, phase=first_phase, strategy=strategy, state=auth_state.public_snapshot())
 
     @app.post("/publish")
     def publish() -> Any:
         body = request.get_json(silent=True) or {}
         target = body.get("phase")
         request_id = body.get("request_id")
-        if target not in NEXT_PHASE:
-            return jsonify(ok=False, error=f"无效阶段：{target}"), 400
 
         drop_after_commit = False
         with auth_state.lock:
             s = auth_state.state
             current = s["phase"]
+            plan = s.get("plan") or {}
+            strategy = plan.get("strategy", STRATEGY_SINGLE)
+            valid_targets = set(NEXT_PHASE[strategy].keys()) | {
+                p for p in NEXT_PHASE[strategy].values() if p
+            }
+            if target not in valid_targets:
+                return jsonify(ok=False, error=f"无效阶段：{target}"), 400
 
             # Idempotent retry after a lost receipt or admin restart.
             if target == current:
@@ -301,7 +387,7 @@ def create_app(state: AuthState | None = None) -> Flask:
                     state=auth_state.public_snapshot(),
                 )
 
-            expected = NEXT_PHASE.get(current)
+            expected = NEXT_PHASE[strategy].get(current)
             if target != expected:
                 return (
                     jsonify(

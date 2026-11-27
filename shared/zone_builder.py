@@ -8,6 +8,8 @@ import dns.rdatatype
 from .config import (
     A_ADDRESSES,
     OWNER,
+    PHASE_DS_RETIRED,
+    PHASE_DS_TRANSITION,
     PHASE_ORIGINAL,
     PHASE_PREPUBLISHED,
     PHASE_RETIRED,
@@ -32,6 +34,9 @@ class PhaseBundle:
     a_rrsig_rrset: Any
     dnskey_wire: bytes
     a_wire: bytes
+    # Every ZSK that signs the A RRset in this bundle (one for single-sign,
+    # two during the double-sign transition).
+    a_signers: list | None = None
 
     @property
     def dnskey_size(self) -> int:
@@ -49,23 +54,29 @@ class PhaseBundle:
         return 0
 
 
-def key_roles_for_phase(phase: str, keys: dict[str, dict]) -> tuple[list[dict], dict, dict]:
+def key_roles_for_phase(
+    phase: str, keys: dict[str, dict]
+) -> tuple[list[dict], dict, list[dict]]:
+    """Return (DNSKEY keys, KSK, all ZSKs that must sign the A RRset)."""
     ksk = keys["ksk"]
     old = keys["zsk_old"]
     new = keys["zsk_new"]
 
     if phase == PHASE_ORIGINAL:
-        dnskey_keys = [ksk, old]
-        a_signer = old
-    elif phase in (PHASE_PREPUBLISHED, PHASE_SWAPPED):
-        dnskey_keys = [ksk, old, new]
-        a_signer = old if phase == PHASE_PREPUBLISHED else new
-    elif phase == PHASE_RETIRED:
-        dnskey_keys = [ksk, new]
-        a_signer = new
-    else:
-        raise ValueError(f"unknown phase: {phase}")
-    return dnskey_keys, ksk, a_signer
+        return [ksk, old], ksk, [old]
+    if phase in (PHASE_PREPUBLISHED,):
+        return [ksk, old, new], ksk, [old]
+    if phase == PHASE_SWAPPED:
+        return [ksk, old, new], ksk, [new]
+    if phase == PHASE_RETIRED:
+        return [ksk, new], ksk, [new]
+    if phase == PHASE_DS_TRANSITION:
+        # Both ZSKs are published and both sign A; resolvers holding either the
+        # old-only or new-only DNSKEY cache can validate one of the two RRSIGs.
+        return [ksk, old, new], ksk, [old, new]
+    if phase == PHASE_DS_RETIRED:
+        return [ksk, new], ksk, [new]
+    raise ValueError(f"unknown phase: {phase}")
 
 
 def build_phase_bundle(
@@ -76,15 +87,21 @@ def build_phase_bundle(
     keys: dict[str, dict],
     sign_time: int,
 ) -> PhaseBundle:
-    dnskey_keys, dnskey_signer, a_signer = key_roles_for_phase(phase, keys)
+    dnskey_keys, dnskey_signer, a_signers = key_roles_for_phase(phase, keys)
 
     dnskey_rrset = make_dnskey_rrset(ZONE, dnskey_ttl, dnskey_keys)
     dnskey_sig = sign_rrset(dnskey_rrset, dnskey_signer, signer=ZONE, now=sign_time)
     dnskey_rrsig_rrset = make_rrsig_rrset(ZONE, dnskey_ttl, dnskey_sig)
 
     a_rrset = make_a_rrset(OWNER, a_ttl, A_ADDRESSES)
-    a_sig = sign_rrset(a_rrset, a_signer, signer=ZONE, now=sign_time)
-    a_rrsig_rrset = make_rrsig_rrset(OWNER, a_ttl, a_sig)
+    # One RRSIG rdata per signing ZSK; they share owner/TTL and form one RRSIG
+    # RRset covering the same A RRset (RFC 4034 allows multiple RRSIGs).
+    a_sigs = [
+        sign_rrset(a_rrset, signer, signer=ZONE, now=sign_time) for signer in a_signers
+    ]
+    a_rrsig_rrset = make_rrsig_rrset(OWNER, a_ttl, a_sigs[0])
+    for extra in a_sigs[1:]:
+        a_rrsig_rrset.add(extra)
 
     dnskey_wire = make_dns_message_wire(
         ZONE, dns.rdatatype.DNSKEY, [dnskey_rrset, dnskey_rrsig_rrset]
@@ -99,6 +116,7 @@ def build_phase_bundle(
         a_rrsig_rrset=a_rrsig_rrset,
         dnskey_wire=dnskey_wire,
         a_wire=a_wire,
+        a_signers=list(a_signers),
     )
 
 
@@ -110,7 +128,14 @@ def all_phase_sizes(
     sign_time: int,
 ) -> dict[str, dict[str, int]]:
     result: dict[str, dict[str, int]] = {}
-    for phase in (PHASE_ORIGINAL, PHASE_PREPUBLISHED, PHASE_SWAPPED, PHASE_RETIRED):
+    for phase in (
+        PHASE_ORIGINAL,
+        PHASE_PREPUBLISHED,
+        PHASE_SWAPPED,
+        PHASE_RETIRED,
+        PHASE_DS_TRANSITION,
+        PHASE_DS_RETIRED,
+    ):
         bundle = build_phase_bundle(
             phase,
             dnskey_ttl=dnskey_ttl,

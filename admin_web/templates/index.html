@@ -77,13 +77,19 @@
       <div><label>完整 UDP/DNS 应答上限（字节）</label><input id="udp_cap" type="number" min="64" max="65535" value="512"></div>
       <div><label>撤旧期限（从开始起秒）</label><input id="retire_seconds" type="number" min="2" value="180"></div>
     </div>
+    <label>换钥策略（auto=优先单签，单签不可行且双签可行时自动用双签）</label>
+    <select id="strategy">
+      <option value="auto" selected>auto：自动选择可行策略</option>
+      <option value="single_sign">仅单签等待（pre-publish + 两段 TTL 等待）</option>
+      <option value="double_sign">仅 A 双签过渡（A 同时带新旧两个 RRSIG）</option>
+    </select>
     <div class="actions">
       <button id="btn-check">只校验/预算报文</button>
       <button id="btn-start" class="primary">校验并开始/重置演练</button>
     </div>
     <div id="plan-verdict"></div>
     <div id="plan-sizes" class="small muted"></div>
-    <p class="small muted">安全节奏：预发布新 ZSK → 等旧 DNSKEY 缓存到期后切换 A/RRSIG → 等含旧 ZSK 签名的 A/RRSIG 缓存到期后删除旧 DNSKEY。边界另加 1 秒余量。</p>
+    <p class="small muted">开始演练不会清空客户端缓存：已缓存记录按取到时的 TTL 自然到期。单签=预发布新 ZSK → 等旧 DNSKEY 缓存到期再切 A/RRSIG → 等旧 A/RRSIG 缓存到期再撤旧；双签=新旧 ZSK 同时发布且 A 双签 → 两类旧缓存都到期后一次性撤旧。边界另加 1 秒余量。</p>
   </section>
 
   <section class="card span4">
@@ -111,9 +117,11 @@
     <label>指定故障阶段（可留空=下一相关阶段）</label>
     <select id="fault-phase">
       <option value="">不指定 / 任意下一阶段</option>
-      <option value="prepublished">prepublished</option>
-      <option value="swapped">swapped</option>
-      <option value="retired">retired</option>
+      <option value="prepublished">prepublished（单签）</option>
+      <option value="swapped">swapped（单签）</option>
+      <option value="retired">retired（单签）</option>
+      <option value="ds_transition">ds_transition（双签）</option>
+      <option value="ds_retired">ds_retired（双签）</option>
     </select>
     <div class="actions">
       <button class="warn" id="btn-fault-reject">模拟阶段不生效</button>
@@ -158,12 +166,23 @@
 </main>
 
 <script>
-const PHASE_ORDER = ["original","prepublished","swapped","retired"];
+const PHASE_ORDER_SINGLE = ["original","prepublished","swapped","retired"];
+const PHASE_ORDER_DOUBLE = ["original","ds_transition","ds_retired"];
 const PHASE_NAMES = {
   original: "原始 old-only",
-  prepublished: "预发布双 DNSKEY",
-  swapped: "切换新 ZSK 签名",
-  retired: "删除旧 ZSK"
+  prepublished: "单签·预发布双 DNSKEY",
+  swapped: "单签·切换新 ZSK 签名",
+  retired: "单签·删除旧 ZSK",
+  ds_transition: "双签·A 新旧双 RRSIG 过渡",
+  ds_retired: "双签·删除旧 ZSK/旧 RRSIG"
+};
+const PHASE_NOTES = {
+  original: "KSK + 旧 ZSK；A 由旧 ZSK 签名",
+  prepublished: "DNSKEY 含 KSK/旧/新；A 仍为旧 ZSK 单签",
+  swapped: "A 改新 ZSK 单签；等待 DNSKEY TTL+1 保证旧 DNSKEY 缓存到期",
+  retired: "等待 A TTL+1，保证旧 ZSK 的 A/RRSIG 缓存到期后删旧 ZSK",
+  ds_transition: "DNSKEY 含新旧 ZSK；A 同时带旧/新两个 RRSIG（应答更大）",
+  ds_retired: "两类旧缓存均到期后，同时删旧 DNSKEY 与旧 RRSIG"
 };
 let view = null, liveAuth = null, lastEvaluation = null, probe = null;
 
@@ -184,7 +203,8 @@ function params(){
     dnskey_ttl: Number($("dnskey_ttl").value),
     a_ttl: Number($("a_ttl").value),
     udp_cap: Number($("udp_cap").value),
-    retire_seconds: Number($("retire_seconds").value)
+    retire_seconds: Number($("retire_seconds").value),
+    strategy: $("strategy").value
   };
 }
 function verdict(el, ok, goodText, badText){
@@ -205,26 +225,33 @@ function renderSteps(){
   const cap = Number(plan?.udp_cap || $("udp_cap").value || 512);
   const dTTL = Number(plan?.dnskey_ttl || $("dnskey_ttl").value);
   const aTTL = Number(plan?.a_ttl || $("a_ttl").value);
+  const strategy = plan?.strategy || lastEvaluation?.strategy || "single_sign";
+  const order = strategy === "double_sign" ? PHASE_ORDER_DOUBLE : PHASE_ORDER_SINGLE;
   const sizes = plan?.sizes || lastEvaluation?.sizes || {};
+  const timing = plan?.schedule_preview || lastEvaluation?.timing || null;
+  const legacy = timing?.legacy || plan?.legacy || {};
   let earliestSwap = eff.prepublished != null ? Number(eff.prepublished) + dTTL + 1 : null;
-  let earliestRetire = eff.swapped != null ? Number(eff.swapped) + aTTL + 1 : null;
+  let earliestRetireSingle = eff.swapped != null ? Number(eff.swapped) + Number(plan?.a_ttl || $("a_ttl").value) + 1 : null;
+  let earliestDsRetire = eff.ds_transition != null
+    ? Number(eff.ds_transition) + Math.max(dTTL, Number(plan?.a_ttl || $("a_ttl").value)) + 1 : null;
   const earliest = {
     original: eff.original ?? null,
-    prepublished: plan?.started_at ?? lastEvaluation?.timing?.prepublish_at ?? null,
-    swapped: earliestSwap ?? plan?.schedule_preview?.swap_earliest_at ?? lastEvaluation?.timing?.swap_earliest_at ?? null,
-    retired: earliestRetire ?? plan?.schedule_preview?.retire_earliest_at ?? lastEvaluation?.timing?.retire_earliest_at ?? null
+    prepublished: plan?.started_at ?? timing?.prepublish_at ?? null,
+    swapped: earliestSwap ?? timing?.single_sign?.swap_earliest_at ?? null,
+    retired: earliestRetireSingle ?? timing?.single_sign?.retire_earliest_at ?? null,
+    ds_transition: plan?.started_at ?? timing?.double_sign?.transition_at ?? null,
+    ds_retired: earliestDsRetire ?? timing?.double_sign?.retire_earliest_at ?? null
   };
   const current = liveAuth?.phase || view?.last_auth?.phase;
-  $("steps-body").innerHTML = PHASE_ORDER.map((p, i) => {
+  $("steps-body").innerHTML = order.map((p, i) => {
     const status = p === current ? pill("权威当前阶段","info") :
       eff[p] != null ? pill("已生效","ok") :
       (earliest[p] != null && now >= earliest[p]) ? pill("到点/待发布","warn") : pill("等待/未发布","");
-    const note = p === "original" ? "KSK + 旧 ZSK；A 由旧 ZSK 签名" :
-      p === "prepublished" ? "DNSKEY 含 KSK/旧/新；A 仍为旧签名" :
-      p === "swapped" ? "等待 DNSKEY TTL+1，确保旧 DNSKEY 缓存已到期" :
-      "等待 A TTL+1，确保旧 ZSK 的 A/RRSIG 缓存已到期";
+    const legacyNote = (p === "prepublished" && legacy.dnskey) ? `开练前旧 DNSKEY 缓存到期=${legacy.dnskey}` :
+      (p === "swapped" && legacy.a) ? `开练前旧 A 缓存到期=${legacy.a}` :
+      (p === "ds_transition" && (legacy.dnskey || legacy.a)) ? `开练前缓存到期 dnskey=${legacy.dnskey ?? "—"} a=${legacy.a ?? "—"}` : "";
     return `<tr>
-      <td><b>${i}. ${PHASE_NAMES[p]}</b><div class="small muted">${note}</div></td>
+      <td><b>${i}. ${PHASE_NAMES[p]}</b><div class="small muted">${PHASE_NOTES[p]}</div>${legacyNote?`<div class="small warn-color">${esc(legacyNote)}</div>`:""}</td>
       <td>${fmtTime(earliest[p])}${earliest[p]!=null && now? `<div class="small muted">${earliest[p]-now>0?"还有 "+(earliest[p]-now)+"s":"已到点 "}</div>`:""}</td>
       <td>${fmtTime(eff[p])}</td>
       <td>${sizeCell(sizes[p]?.dnskey, cap)}</td>
@@ -283,9 +310,17 @@ function renderProbe(r){
 }
 $("btn-check").onclick = async () => {
   lastEvaluation = await api("/api/plan/check", params());
-  verdict($("plan-verdict"), lastEvaluation.feasible, "参数可行：所有阶段报文均在限额内，撤旧期限满足安全等待。", (lastEvaluation.errors||[]).join("；"));
+  verdict($("plan-verdict"), lastEvaluation.feasible,
+    `参数可行：采用 ${lastEvaluation.strategy} 策略，所有阶段报文均在限额内且撤旧期限满足安全等待。`,
+    (lastEvaluation.errors||[]).join("；"));
   if (lastEvaluation.sizes) {
-    $("plan-sizes").innerHTML = "最大报文 " + lastEvaluation.max_size + "B；" + Object.entries(lastEvaluation.sizes).map(([k,v])=>`${k}: A=${v.a}/KEY=${v.dnskey}`).join("，");
+    const t = lastEvaluation.timing || {};
+    const s = t.single_sign, d = t.double_sign;
+    const line = (name, x) => x ? `${name}：最大报文 ${x.size_max}B（${x.size_ok?"限额内":"超限"}），撤旧最早 ${x.retire_earliest_at}，需 ${x.required_seconds}s（${x.time_ok?"期限内":"超期"}）${x.feasible?" ✓":" ✗"}` : "";
+    $("plan-sizes").innerHTML =
+      `<div>最大报文（全阶段）${lastEvaluation.max_size}B；自动选择：${esc(t.chosen || "无可行方案")}</div>` +
+      `<div>${esc(line("单签等待", s))}</div><div>${esc(line("A 双签过渡", d))}</div>` +
+      `<div class="muted">各阶段：` + Object.entries(lastEvaluation.sizes).map(([k,v])=>`${k}: A=${v.a}/KEY=${v.dnskey}`).join("，") + `</div>`;
     renderSteps();
   }
 };

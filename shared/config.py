@@ -21,23 +21,67 @@ PHASE_ORIGINAL = "original"
 PHASE_PREPUBLISHED = "prepublished"
 PHASE_SWAPPED = "swapped"
 PHASE_RETIRED = "retired"
-PHASES = [
+# A-double-RRSIG transition uses its own two published phases.
+PHASE_DS_TRANSITION = "ds_transition"
+PHASE_DS_RETIRED = "ds_retired"
+SINGLE_PHASES = [
     PHASE_ORIGINAL,
     PHASE_PREPUBLISHED,
     PHASE_SWAPPED,
     PHASE_RETIRED,
 ]
+DOUBLE_PHASES = [
+    PHASE_ORIGINAL,
+    PHASE_DS_TRANSITION,
+    PHASE_DS_RETIRED,
+]
+PHASES = SINGLE_PHASES
+# Every phase the authority may ever persist.
+ALL_PHASES = [
+    PHASE_ORIGINAL,
+    PHASE_PREPUBLISHED,
+    PHASE_SWAPPED,
+    PHASE_RETIRED,
+    PHASE_DS_TRANSITION,
+    PHASE_DS_RETIRED,
+]
+
+# Rollover strategies.
+#   single : pre-publish new ZSK in DNSKEY, wait the DNSKEY TTL before swapping
+#            the A/RRSIG signer, then wait the A TTL before retiring the old ZSK
+#            (one RRSIG per RRset at any time).
+#   double : publish new ZSK in DNSKEY and sign A with BOTH ZSKs at once; after
+#            both pre-existing cache buckets have expired, remove old DNSKEY and
+#            old RRSIG together (two A RRSIGs during the transition).
+STRATEGY_SINGLE = "single_sign"
+STRATEGY_DOUBLE = "double_sign"
+STRATEGIES = [STRATEGY_SINGLE, STRATEGY_DOUBLE]
+# "auto" picks single-sign when it is feasible (smaller responses), otherwise
+# double-sign when that one is feasible.
+STRATEGY_AUTO = "auto"
+
+# Strategy-specific next-phase maps. The authority consults the plan's strategy
+# so a stale generic target can never jump across strategies.
 NEXT_PHASE = {
-    PHASE_ORIGINAL: PHASE_PREPUBLISHED,
-    PHASE_PREPUBLISHED: PHASE_SWAPPED,
-    PHASE_SWAPPED: PHASE_RETIRED,
-    PHASE_RETIRED: None,
+    STRATEGY_SINGLE: {
+        PHASE_ORIGINAL: PHASE_PREPUBLISHED,
+        PHASE_PREPUBLISHED: PHASE_SWAPPED,
+        PHASE_SWAPPED: PHASE_RETIRED,
+        PHASE_RETIRED: None,
+    },
+    STRATEGY_DOUBLE: {
+        PHASE_ORIGINAL: PHASE_DS_TRANSITION,
+        PHASE_DS_TRANSITION: PHASE_DS_RETIRED,
+        PHASE_DS_RETIRED: None,
+    },
 }
 PHASE_LABELS = {
     PHASE_ORIGINAL: "原始阶段：KSK + 旧 ZSK，A 由旧 ZSK 签名",
-    PHASE_PREPUBLISHED: "预发布：DNSKEY 增加新 ZSK，A 仍由旧 ZSK 签名",
-    PHASE_SWAPPED: "已切换：A/RRSIG 改用新 ZSK，DNSKEY 暂留旧 ZSK",
-    PHASE_RETIRED: "已撤旧：DNSKEY 仅保留 KSK + 新 ZSK",
+    PHASE_PREPUBLISHED: "单签-预发布：DNSKEY 增加新 ZSK，A 仍由旧 ZSK 单签",
+    PHASE_SWAPPED: "单签-已切换：A/RRSIG 改用新 ZSK 单签，DNSKEY 暂留旧 ZSK",
+    PHASE_RETIRED: "单签-已撤旧：DNSKEY 仅保留 KSK + 新 ZSK",
+    PHASE_DS_TRANSITION: "双签过渡：DNSKEY 含新旧 ZSK，A 同时带旧/新两个 RRSIG",
+    PHASE_DS_RETIRED: "双签-已撤旧：DNSKEY 仅留 KSK + 新 ZSK，A 仅新 ZSK 签名",
 }
 
 # Integer drill-clock boundary margin. At equality a TTL cache is treated as
